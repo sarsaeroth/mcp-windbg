@@ -306,6 +306,17 @@ class DumpProcess(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None)
 
 
+class TriageQuery(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    filter: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional argument for the underlying command, e.g. a module name for "
+            "get_modules, or a process address for list_vad."))
+    verbose: bool = Field(default=False, description="Ask the command for its detailed form.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
 class OpenKdSession(BaseModel):
     """Parameters for attaching to a kernel target (-k, kd.exe)."""
     connection_string: str = Field(description="Kernel connection string: KDNET 'net:port=50000,key=1.2.3.4', named pipe 'com:pipe,port=\\\\.\\pipe\\com_1,baud=115200', or serial 'com:port=COM1,baud=115200'.")
@@ -580,6 +591,59 @@ def _create_server(
                 inputSchema=DumpProcess.model_json_schema(),
             ),
             Tool(
+                name="get_modules",
+                description="Loaded modules with base addresses and paths (lm). Pass a name in 'filter' to narrow it.",
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="get_threads",
+                description="Threads in the target, with the current one marked (~).",
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="get_stack",
+                description="""
+                Call stack for the current thread (k). Verbose adds arguments and frame pointers (kb).
+                Pass '*' in filter for every thread's stack (~*k), which is how you find the thread
+                doing the work when the current one is idle.
+                """,
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="get_registers",
+                description="CPU registers (r). Verbose includes the segment and floating point sets.",
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="list_handles",
+                description="""
+                Open handles (!handle). The named objects a sample holds - mutexes, files, registry
+                keys, sections - are among the most durable host IOCs it produces.
+                """,
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="get_peb_teb",
+                description="""
+                Process and thread environment blocks (!peb / !teb). Shows the command line, image
+                path, loaded module lists and the debugger-visible flags.
+                """,
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="list_vad",
+                description="""
+                Virtual address descriptors (!vad). Private, committed, executable regions with no
+                backing file are where injected and freshly unpacked code lives.
+                """,
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
+                name="analyze_crash",
+                description="Run !analyze -v on the current state. Works on a live session, not only a dump.",
+                inputSchema=TriageQuery.model_json_schema(),
+            ),
+            Tool(
                 name="open_kd_session",
                 description="""
                 Attach to a kernel target with kd.exe (-k). Waits for the target to connect, breaks in,
@@ -662,6 +726,9 @@ def _create_server(
                 return filter_tool_content(name, _handle_open_kd_session(
                     arguments, kd_path, symbols_path, timeout, verbose
                 ), call_id)
+
+            if name in _TRIAGE:
+                return filter_tool_content(name, _handle_triage(name, arguments, timeout), call_id)
 
             if name == "read_memory":
                 return filter_tool_content(name, _handle_read_memory(arguments, timeout), call_id)
@@ -964,6 +1031,39 @@ def _create_server(
         return [TextContent(type="text", text=(
             f"```\n{command}\n{body}\n```\n{note}\n"
             f"The dump is on the GUEST at {args.output_path}; retrieve it to analyse it here.\n"))]
+
+    # tool name -> (plain command, verbose command, needs the filter appended)
+    _TRIAGE = {
+        "get_modules":   ("lm",       "lm v",       True),
+        "get_threads":   ("~",        "~",          False),
+        "get_stack":     ("k",        "kb",         False),
+        "get_registers": ("r",        "r;rM 0x3f",  False),
+        "list_handles":  ("!handle",  "!handle 0 f", True),
+        "get_peb_teb":   ("!peb",     "!peb;!teb",  False),
+        "list_vad":      ("!vad",     "!vad 0 1",   True),
+        "analyze_crash": ("!analyze", "!analyze -v", False),
+    }
+
+    def _handle_triage(tool_name, arguments, server_timeout):
+        args = TriageQuery(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+        plain, detailed, takes_filter = _TRIAGE[tool_name]
+        command = detailed if args.verbose else plain
+
+        if args.filter:
+            if tool_name == "get_stack" and args.filter == "*":
+                # Every thread's stack: the thread doing the work is often not
+                # the one that happens to be current.
+                command = f"~*{command}"
+            elif takes_filter:
+                command = f"{command} {args.filter}"
+
+        sections = []
+        for part in command.split(";"):
+            out = session.send_command(part.strip(), timeout=effective)
+            sections.append(f"```\n{part.strip()}\n" + "\n".join(out) + "\n```\n")
+        return [TextContent(type="text", text="\n".join(sections))]
 
     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
         args = OpenKdSession(**arguments)
