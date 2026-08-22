@@ -51,6 +51,26 @@ CDB_COMMAND_TIMEOUT = 60
 KD_COMMAND_TIMEOUT = 120
 
 
+# Debugger output is unbounded. 'lm v' on a large process, 'u' over a big
+# range, or !analyze -v on a complex dump can each emit megabytes, and a caller
+# working within a context window cannot use that. Output is truncated with a
+# marker rather than cut silently, so a short answer is never mistaken for the
+# whole story.
+MAX_TOOL_OUTPUT = int(os.environ.get("MCP_WINDBG_MAX_OUTPUT", "200000"))
+
+
+def _cap(text: str) -> str:
+    """Truncate long output, keeping both ends and saying what was dropped."""
+    if len(text) <= MAX_TOOL_OUTPUT:
+        return text
+    half = MAX_TOOL_OUTPUT // 2
+    dropped = len(text) - MAX_TOOL_OUTPUT
+    return (text[:half]
+            + f"\n\n... [{dropped} characters omitted. Raise MCP_WINDBG_MAX_OUTPUT, "
+              f"or narrow the command - a range on 'u', a module on 'lm', a pid.] ...\n\n"
+            + text[-half:])
+
+
 def _effective_timeout(per_call: Optional[int], tool_default: int, server_timeout: int) -> int:
     """Resolve a call's timeout: explicit override, else max(default, floor)."""
     if per_call and per_call > 0:
@@ -502,9 +522,14 @@ def _create_server(
         return content_filter.process_input(tool_name, arguments, transport, call_id) or {}
 
     def filter_tool_content(tool_name: str, content: list[TextContent], call_id: str) -> list[TextContent]:
-        if content_filter is None:
-            return content
-        return content_filter.process_output(tool_name, content, transport, call_id)
+        if content_filter is not None:
+            content = content_filter.process_output(tool_name, content, transport, call_id)
+        # Capped last, so the limit applies to whatever the filter produced -
+        # a filter can rewrite text and is not required to shrink it.
+        for item in content:
+            if isinstance(item, TextContent) and isinstance(item.text, str):
+                item.text = _cap(item.text)
+        return content
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:

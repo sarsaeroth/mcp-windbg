@@ -1,0 +1,819 @@
+From e0a5d481f894c054591e4765eb8ad271993aab9a Mon Sep 17 00:00:00 2001
+From: Peter Clark <petergclark98@gmail.com>
+Date: Sat, 22 Aug 2026 04:37:31 -0600
+Subject: [PATCH 2/5] feat: typed breakpoints, including ba hardware/data
+ breakpoints
+
+Breakpoints could only be set by sending raw text through run_cdb_command, so
+the caller had to know WinDbg's syntax and the result came back as prose.
+
+Adds set_breakpoint, list_breakpoints and clear_breakpoint, plus a pure
+build_breakpoint_command() in debug_session so the command construction is
+testable without a debugger or Windows.
+
+The three kinds are exposed deliberately, because they are not interchangeable:
+
+- software (bp) patches an int3 into the instruction stream. Cheap and
+  effectively unlimited, but it MODIFIES memory, so a target that checksums
+  itself will see it.
+- deferred (bu) resolves when the module appears - the only way to break on
+  code that has not been loaded yet, such as a payload mapped later.
+- hardware (ba) uses the CPU debug registers. Only four can be active, but
+  memory is untouched and it can trigger on READ or WRITE as well as execute.
+
+The read case is the one worth calling out: it catches code that reads an
+instruction without executing it. Reading a syscall stub to recover its
+service number, then issuing the syscall from elsewhere, is invisible to an
+execution breakpoint and obvious to 'ba r'.
+
+clear_breakpoint also disables and re-enables (bd/be) so a breakpoint can be
+parked without losing it. Conditions compile to '.if (cond) {} .else {gc}',
+so a non-matching hit resumes on its own instead of stopping.
+---
+ ...ogram-under-the-debugger-and-attach-.patch | 484 ++++++++++++++++++
+ src/mcp_windbg/debug_session.py               |  52 ++
+ src/mcp_windbg/server.py                      | 134 +++++
+ .../tests/test_build_debugger_args.py         |  43 ++
+ 4 files changed, 713 insertions(+)
+ create mode 100644 diff/0001-feat-launch-a-program-under-the-debugger-and-attach-.patch
+
+diff --git a/diff/0001-feat-launch-a-program-under-the-debugger-and-attach-.patch b/diff/0001-feat-launch-a-program-under-the-debugger-and-attach-.patch
+new file mode 100644
+index 0000000..d36e552
+--- /dev/null
++++ b/diff/0001-feat-launch-a-program-under-the-debugger-and-attach-.patch
+@@ -0,0 +1,484 @@
++From 4593b6731c6699c994a3e82875cb1f893c522426 Mon Sep 17 00:00:00 2001
++From: Peter Clark <petergclark98@gmail.com>
++Date: Sat, 22 Aug 2026 04:34:43 -0600
++Subject: [PATCH] feat: launch a program under the debugger, and attach by pid
++
++The user-mode session could open a crash dump or connect to a 'cdb -server'
++someone had already started, but it could not start a program itself or attach
++to a running process. That left the most common live-debugging case - I have a
++binary, debug it - reachable only by standing up a debug server by hand first.
++
++- build_debugger_args gains launch_command, attach_pid, follow_children,
++  initial_break and noninvasive.
++- CDBSession accepts launch_command and attach_pid alongside the existing
++  modes, and is_live_session now derives from 'not a dump' rather than
++  'is a remote', so launched and attached targets are correctly treated as
++  live.
++- New tools open_cdb_launch and open_cdb_attach.
++
++Defaults chosen for the awkward cases:
++
++- follow_children (-o) is on. A launcher or dropper does its work in a child,
++  and without it the debugger sits on a parent that has already exited.
++- initial_break is on, so the target stops before running any of its own code.
++  That is the only point at which breakpoints can be set on something that
++  unpacks or tampers with itself immediately.
++- noninvasive (-pv) omits -o, since a session that cannot control the target
++  cannot debug its children either.
++
++The launch target is appended last: anything after it on a cdb command line is
++passed to the debuggee rather than the debugger, so a target placed earlier
++silently swallows the debugger's own options. test_build_debugger_args.py
++covers that ordering along with each mode.
++---
++ diff/README.md                                |  22 ++++
++ src/mcp_windbg/cdb_session.py                 |  54 ++++++--
++ src/mcp_windbg/debug_session.py               |  36 ++++++
++ src/mcp_windbg/server.py                      | 115 ++++++++++++++++++
++ .../tests/test_build_debugger_args.py         |  82 +++++++++++++
++ 5 files changed, 300 insertions(+), 9 deletions(-)
++ create mode 100644 diff/README.md
++ create mode 100644 src/mcp_windbg/tests/test_build_debugger_args.py
++
++diff --git a/diff/README.md b/diff/README.md
++new file mode 100644
++index 0000000..005fc78
++--- /dev/null
+++++ b/diff/README.md
++@@ -0,0 +1,22 @@
+++# Patches for mcp-windbg
+++
+++Changes made in the Agentic-RE platform, exported for review and upstream push.
+++
+++- **Working copy:** `~/Agentic-RE/mcp-windbg` (git submodule)
+++- **Base commit these apply to:** `4f3305094d0b8f947c844d7cc8d7914aa1ad2b1b`
+++- **Upstream:** https://github.com/sarsaeroth/mcp-windbg
+++
+++## Applying
+++
+++```bash
+++cd ~/mcp-windbg
+++git checkout 4f3305094d0b8f947c844d7cc8d7914aa1ad2b1b
+++git am diff/*.patch
+++```
+++
+++Patches are `git format-patch` mailboxes, so `git am` preserves the message
+++and authorship. Commit hashes will differ from the working copy — `git am`
+++rewrites the committer and date — but the tree content is identical.
+++
+++If a patch does not apply, check you are on the base commit above rather than
+++on the branch tip; they are not always the same.
++diff --git a/src/mcp_windbg/cdb_session.py b/src/mcp_windbg/cdb_session.py
++index 95bad9d..9899d6b 100644
++--- a/src/mcp_windbg/cdb_session.py
+++++ b/src/mcp_windbg/cdb_session.py
++@@ -1,9 +1,11 @@
++ """User-mode debugging session driven by ``cdb.exe``.
++ 
++-Handles the two user-mode attach modes:
+++Handles the user-mode attach modes:
++ 
++-- a crash **dump** (``-z``), a static target, and
++-- a user-mode **remote** debug server (``-remote``), a live target.
+++- a crash **dump** (``-z``), a static target,
+++- a user-mode **remote** debug server (``-remote``), a live target,
+++- **launching** a new process under the debugger, and
+++- **attaching** to an already-running process by pid (``-p``).
++ 
++ Kernel debugging lives in :mod:`kd_session` (it needs ``kd.exe`` and a different
++ connect handshake). The shared subprocess/marker machinery is in
++@@ -53,6 +55,11 @@ class CDBSession(DebuggerSession):
++         verbose: bool = False,
++         additional_args: Optional[List[str]] = None,
++         auto_dump_dir_symbols: bool = True,
+++        launch_command: Optional[List[str]] = None,
+++        attach_pid: Optional[int] = None,
+++        follow_children: bool = True,
+++        initial_break: bool = True,
+++        noninvasive: bool = False,
++     ):
++         """Start a user-mode session.
++ 
++@@ -65,24 +72,48 @@ class CDBSession(DebuggerSession):
++             verbose: Echo debugger output for debugging.
++             additional_args: Extra cdb.exe arguments.
++             auto_dump_dir_symbols: Prepend the dump's directory to the symbol path.
+++            launch_command: Executable and its arguments, to start under the debugger.
+++            attach_pid: Process id to attach to.
+++            follow_children: Debug child processes too (``-o``). Default True.
+++            initial_break: Stop at the initial breakpoint so breakpoints can be
+++                set before the target runs. Default True.
+++            noninvasive: Attach without suspending or controlling (``-pv``).
++ 
++         Raises:
++             CDBError: cdb.exe not found or failed to start / initialize.
++-            FileNotFoundError: the dump file does not exist.
++-            ValueError: neither or both attach sources provided.
+++            FileNotFoundError: the dump file or launch executable does not exist.
+++            ValueError: no attach source, or more than one, provided.
++         """
++-        provided = [c for c in (dump_path, remote_connection) if c]
+++        provided = [
+++            c for c in (dump_path, remote_connection, launch_command,
+++                        attach_pid if attach_pid is not None else None)
+++            if c is not None and c != []
+++        ]
++         if not provided:
++-            raise ValueError("Either dump_path or remote_connection must be provided")
+++            raise ValueError(
+++                "One of dump_path, remote_connection, launch_command or "
+++                "attach_pid must be provided"
+++            )
++         if len(provided) > 1:
++-            raise ValueError("dump_path and remote_connection are mutually exclusive")
+++            raise ValueError(
+++                "dump_path, remote_connection, launch_command and attach_pid "
+++                "are mutually exclusive"
+++            )
++ 
++         if dump_path and not os.path.isfile(dump_path):
++             raise FileNotFoundError(f"Dump file not found: {dump_path}")
+++        if launch_command and not os.path.isfile(launch_command[0]):
+++            raise FileNotFoundError(f"Executable not found: {launch_command[0]}")
+++        if attach_pid is not None and attach_pid <= 0:
+++            raise ValueError(f"Invalid pid: {attach_pid}")
++ 
++         self.dump_path = dump_path
++         self.remote_connection = remote_connection
++-        self.is_live_session = bool(remote_connection)
+++        self.launch_command = launch_command
+++        self.attach_pid = attach_pid
+++        # A dump is the only static target; everything else is a live process
+++        # that can be resumed, single-stepped and broken into.
+++        self.is_live_session = not bool(dump_path)
++ 
++         cdb_path = find_executable(DEFAULT_CDB_PATHS, cdb_path)
++         if not cdb_path:
++@@ -100,6 +131,11 @@ class CDBSession(DebuggerSession):
++             remote_connection=remote_connection,
++             symbols_path=symbols_path,
++             additional_args=additional_args,
+++            launch_command=launch_command,
+++            attach_pid=attach_pid,
+++            follow_children=follow_children,
+++            initial_break=initial_break,
+++            noninvasive=noninvasive,
++         )
++ 
++         super().__init__(
++diff --git a/src/mcp_windbg/debug_session.py b/src/mcp_windbg/debug_session.py
++index bb482cd..e52b426 100644
++--- a/src/mcp_windbg/debug_session.py
+++++ b/src/mcp_windbg/debug_session.py
++@@ -48,6 +48,11 @@ def build_debugger_args(
++     kernel_connection: Optional[str] = None,
++     symbols_path: Optional[str] = None,
++     additional_args: Optional[List[str]] = None,
+++    launch_command: Optional[List[str]] = None,
+++    attach_pid: Optional[int] = None,
+++    follow_children: bool = True,
+++    initial_break: bool = True,
+++    noninvasive: bool = False,
++ ) -> List[str]:
++     """Assemble the debugger command line for a session.
++ 
++@@ -60,9 +65,23 @@ def build_debugger_args(
++     - ``kernel_connection`` attaches to a kernel target with ``-k`` (KDNET
++       ``net:port=,key=``, named pipe ``com:pipe,port=\\\\.\\pipe\\name,...``, or
++       serial ``com:port=COM1,baud=115200``).
+++    - ``launch_command`` starts a new process under the debugger.
+++    - ``attach_pid`` attaches to an already-running process with ``-p``.
++ 
++     ``-remote`` and ``-k`` are different mechanisms: ``-remote`` cannot drive a
++     kernel cable and ``-k`` cannot drive a user-mode debug server.
+++
+++    Launch and attach options:
+++
+++    - ``follow_children`` adds ``-o``, so child processes are debugged too. On by
+++      default because a launcher or dropper does its work in a child, and
+++      without it the debugger sits on a parent that has already exited.
+++    - ``initial_break`` keeps the initial breakpoint, which is what lets
+++      breakpoints be set before any of the target's own code runs. Clearing it
+++      adds ``-g``.
+++    - ``noninvasive`` uses ``-pv``, attaching without suspending the target and
+++      without the ability to control it. Useful for inspecting a process whose
+++      timing must not change.
++     """
++     args = [debugger_path]
++ 
++@@ -72,6 +91,18 @@ def build_debugger_args(
++         args.extend(["-remote", remote_connection])
++     elif kernel_connection:
++         args.extend(["-k", kernel_connection])
+++    elif attach_pid is not None:
+++        if noninvasive:
+++            args.append("-pv")
+++        args.extend(["-p", str(attach_pid)])
+++
+++    if launch_command or attach_pid is not None:
+++        # -o is meaningless for a non-invasive attach: that session cannot
+++        # control the target, so it cannot debug a child either.
+++        if follow_children and not noninvasive:
+++            args.append("-o")
+++        if not initial_break:
+++            args.append("-g")
++ 
++     if symbols_path:
++         args.extend(["-y", symbols_path])
++@@ -79,6 +110,11 @@ def build_debugger_args(
++     if additional_args:
++         args.extend(additional_args)
++ 
+++    # The target command line must come last: everything after it is passed to
+++    # the debuggee, not to the debugger.
+++    if launch_command:
+++        args.extend(launch_command)
+++
++     return args
++ 
++ 
++diff --git a/src/mcp_windbg/server.py b/src/mcp_windbg/server.py
++index 6caba50..020f018 100644
++--- a/src/mcp_windbg/server.py
+++++ b/src/mcp_windbg/server.py
++@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
++ #   - a KDNET memory read can be slow, especially on a flaky link.
++ CDB_DUMP_OPEN_TIMEOUT = 180
++ CDB_REMOTE_OPEN_TIMEOUT = 60
+++CDB_LAUNCH_TIMEOUT = 90
+++CDB_ATTACH_TIMEOUT = 60
++ KD_OPEN_TIMEOUT = 60
++ CDB_COMMAND_TIMEOUT = 60
++ KD_COMMAND_TIMEOUT = 120
++@@ -162,6 +164,38 @@ class OpenCdbRemote(BaseModel):
++     timeout_seconds: Optional[int] = Field(default=None, description="Override the connect timeout (seconds).")
++ 
++ 
+++class OpenCdbLaunch(BaseModel):
+++    target_path: str = Field(description="Full path to the executable to start under the debugger.")
+++    target_args: Optional[list[str]] = Field(
+++        default=None, description="Arguments passed to the target, not to the debugger.")
+++    initial_break: bool = Field(
+++        default=True,
+++        description=(
+++            "Stop at the initial breakpoint before any of the target's own code "
+++            "runs. Keep this True to set breakpoints on a sample before it "
+++            "executes; set False to let it run immediately."))
+++    follow_children: bool = Field(
+++        default=True,
+++        description=(
+++            "Debug child processes too (-o). Needed for launchers and droppers, "
+++            "which do their real work in a child."))
+++    symbols_path: Optional[str] = Field(default=None, description="Extra symbol search path.")
+++    timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
+++
+++
+++class OpenCdbAttach(BaseModel):
+++    pid: int = Field(description="Process id to attach to.")
+++    noninvasive: bool = Field(
+++        default=False,
+++        description=(
+++            "Attach without suspending or controlling the target (-pv). Use when "
+++            "the process must keep running and its timing must not change; the "
+++            "session is then read-only."))
+++    follow_children: bool = Field(default=True, description="Debug child processes too (-o).")
+++    symbols_path: Optional[str] = Field(default=None, description="Extra symbol search path.")
+++    timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
+++
+++
++ class OpenKdSession(BaseModel):
++     """Parameters for attaching to a kernel target (-k, kd.exe)."""
++     connection_string: str = Field(description="Kernel connection string: KDNET 'net:port=50000,key=1.2.3.4', named pipe 'com:pipe,port=\\\\.\\pipe\\com_1,baud=115200', or serial 'com:port=COM1,baud=115200'.")
++@@ -351,6 +385,27 @@ def _create_server(
++                 """,
++                 inputSchema=OpenCdbRemote.model_json_schema(),
++             ),
+++            Tool(
+++                name="open_cdb_launch",
+++                description="""
+++                Start a program under the debugger and stop before it runs any of its own code.
+++                This is how you debug a sample you have on disk: previously the only live option
+++                was connecting to a 'cdb -server' someone had already started by hand.
+++                Child processes are followed by default (-o), which launchers and droppers need.
+++                Returns a session_id for the breakpoint, memory, execution and triage tools.
+++                """,
+++                inputSchema=OpenCdbLaunch.model_json_schema(),
+++            ),
+++            Tool(
+++                name="open_cdb_attach",
+++                description="""
+++                Attach the debugger to an already-running process by pid. Use for a process that
+++                is already live, or one spawned by something else you are watching.
+++                Set noninvasive to inspect without suspending or controlling it, when the target's
+++                timing must not change. Returns a session_id.
+++                """,
+++                inputSchema=OpenCdbAttach.model_json_schema(),
+++            ),
++             Tool(
++                 name="open_kd_session",
++                 description="""
++@@ -420,6 +475,16 @@ def _create_server(
++                     arguments, cdb_path, symbols_path, timeout, verbose
++                 ), call_id)
++ 
+++            if name == "open_cdb_launch":
+++                return filter_tool_content(name, _handle_open_cdb_launch(
+++                    arguments, cdb_path, symbols_path, timeout, verbose
+++                ), call_id)
+++
+++            if name == "open_cdb_attach":
+++                return filter_tool_content(name, _handle_open_cdb_attach(
+++                    arguments, cdb_path, symbols_path, timeout, verbose
+++                ), call_id)
+++
++             if name == "open_kd_session":
++                 return filter_tool_content(name, _handle_open_kd_session(
++                     arguments, kd_path, symbols_path, timeout, verbose
++@@ -535,6 +600,56 @@ def _create_server(
++         results.extend(_optional_sections(session, args, effective))
++         return [TextContent(type="text", text="".join(results))]
++ 
+++    def _handle_open_cdb_launch(arguments, cdb_path, symbols_path, server_timeout, verbose):
+++        args = OpenCdbLaunch(**arguments)
+++        effective = _effective_timeout(args.timeout_seconds, CDB_LAUNCH_TIMEOUT, server_timeout)
+++        effective_symbols = _combine_symbols(args.symbols_path, symbols_path)
+++        command = [args.target_path] + list(args.target_args or [])
+++        try:
+++            session = CDBSession(
+++                launch_command=command, cdb_path=cdb_path,
+++                symbols_path=effective_symbols, timeout=effective, verbose=verbose,
+++                follow_children=args.follow_children, initial_break=args.initial_break,
+++            )
+++        except Exception as e:
+++            raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to launch target under cdb: {e}"))
+++
+++        session_id = _register_session(session, "cdb", f"launch {args.target_path}")
+++        results = [_session_header(session_id, "cdb", f"launched {' '.join(command)}")]
+++        if args.initial_break:
+++            results.append(
+++                "The target is stopped at the initial breakpoint. Its own code has not run yet, "
+++                "so this is the point to set breakpoints before resuming.\n\n")
+++        modules = session.send_command("lm", timeout=effective)
+++        results.append("### Loaded Modules\n```\n" + "\n".join(modules) + "\n```\n\n")
+++        registers = session.send_command("r", timeout=effective)
+++        results.append("### Registers\n```\n" + "\n".join(registers) + "\n```\n\n")
+++        return [TextContent(type="text", text="".join(results))]
+++
+++    def _handle_open_cdb_attach(arguments, cdb_path, symbols_path, server_timeout, verbose):
+++        args = OpenCdbAttach(**arguments)
+++        effective = _effective_timeout(args.timeout_seconds, CDB_ATTACH_TIMEOUT, server_timeout)
+++        effective_symbols = _combine_symbols(args.symbols_path, symbols_path)
+++        try:
+++            session = CDBSession(
+++                attach_pid=args.pid, cdb_path=cdb_path,
+++                symbols_path=effective_symbols, timeout=effective, verbose=verbose,
+++                follow_children=args.follow_children, noninvasive=args.noninvasive,
+++            )
+++        except Exception as e:
+++            raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to attach to pid {args.pid}: {e}"))
+++
+++        mode = "non-invasively " if args.noninvasive else ""
+++        session_id = _register_session(session, "cdb", f"attach pid {args.pid}")
+++        results = [_session_header(session_id, "cdb", f"{mode}attached to pid {args.pid}")]
+++        if args.noninvasive:
+++            results.append(
+++                "Non-invasive attach: the target is not suspended and cannot be controlled. "
+++                "Memory and state can be read; execution control and breakpoints cannot be used.\n\n")
+++        target_info = session.send_command("!peb", timeout=effective)
+++        results.append("### Target Process Information\n```\n" + "\n".join(target_info) + "\n```\n\n")
+++        return [TextContent(type="text", text="".join(results))]
+++
++     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
++         args = OpenKdSession(**arguments)
++         effective = _effective_timeout(args.timeout_seconds, KD_OPEN_TIMEOUT, server_timeout)
++diff --git a/src/mcp_windbg/tests/test_build_debugger_args.py b/src/mcp_windbg/tests/test_build_debugger_args.py
++new file mode 100644
++index 0000000..c5b518e
++--- /dev/null
+++++ b/src/mcp_windbg/tests/test_build_debugger_args.py
++@@ -0,0 +1,82 @@
+++"""Command-line construction for every attach mode.
+++
+++These are pure argument-assembly checks, so they run anywhere - unlike the
+++scenario suites, which need a real cdb.exe and therefore Windows.
+++
+++The ordering assertions matter more than they look: anything after the target
+++on a cdb command line is passed to the debuggee rather than the debugger, so a
+++target that is not last silently swallows the debugger's own options.
+++"""
+++
+++from __future__ import annotations
+++
+++import pytest
+++
+++from mcp_windbg.debug_session import build_debugger_args
+++
+++
+++def test_dump_mode():
+++    args = build_debugger_args("cdb.exe", dump_path=r"C:\d.dmp")
+++    assert args == ["cdb.exe", "-z", r"C:\d.dmp"]
+++
+++
+++def test_remote_mode():
+++    args = build_debugger_args("cdb.exe", remote_connection="tcp:Port=5005,Server=h")
+++    assert args == ["cdb.exe", "-remote", "tcp:Port=5005,Server=h"]
+++
+++
+++def test_kernel_mode():
+++    args = build_debugger_args("kd.exe", kernel_connection="com:port=COM1,baud=115200")
+++    assert args == ["kd.exe", "-k", "com:port=COM1,baud=115200"]
+++
+++
+++def test_launch_follows_children_and_keeps_initial_break_by_default():
+++    args = build_debugger_args("cdb.exe", launch_command=[r"C:\s\evil.exe", "--flag"])
+++    assert args == ["cdb.exe", "-o", r"C:\s\evil.exe", "--flag"]
+++    # No -g: the initial breakpoint is what lets breakpoints be set before the
+++    # target's own code runs.
+++    assert "-g" not in args
+++
+++
+++def test_launch_can_skip_the_initial_break():
+++    args = build_debugger_args(
+++        "cdb.exe", launch_command=[r"C:\s\evil.exe"], initial_break=False
+++    )
+++    assert "-g" in args
+++
+++
+++def test_launch_target_stays_last():
+++    args = build_debugger_args(
+++        "cdb.exe",
+++        launch_command=[r"C:\s\evil.exe", "-a"],
+++        symbols_path=r"C:\sym",
+++        additional_args=["-netsyms", "no"],
+++    )
+++    assert args[-2:] == [r"C:\s\evil.exe", "-a"]
+++    assert "-y" in args and "-netsyms" in args
+++
+++
+++def test_attach_by_pid():
+++    args = build_debugger_args("cdb.exe", attach_pid=1234)
+++    assert "-p" in args and "1234" in args
+++    assert "-pv" not in args
+++
+++
+++def test_noninvasive_attach_drops_follow_children():
+++    # -o cannot apply to a session that cannot control the target, so it is
+++    # omitted rather than passed and ignored.
+++    args = build_debugger_args("cdb.exe", attach_pid=1234, noninvasive=True)
+++    assert "-pv" in args
+++    assert "-o" not in args
+++
+++
+++def test_modes_are_independent():
+++    for kwargs in (
+++        {"dump_path": r"C:\d.dmp"},
+++        {"remote_connection": "tcp:Port=1,Server=h"},
+++        {"launch_command": [r"C:\a.exe"]},
+++        {"attach_pid": 7},
+++    ):
+++        args = build_debugger_args("cdb.exe", **kwargs)
+++        assert args[0] == "cdb.exe"
+++        assert len(args) > 1
++-- 
++2.53.0
++
+diff --git a/src/mcp_windbg/debug_session.py b/src/mcp_windbg/debug_session.py
+index e52b426..2e95e9e 100644
+--- a/src/mcp_windbg/debug_session.py
++++ b/src/mcp_windbg/debug_session.py
+@@ -37,6 +37,58 @@ PROMPT_REGEX = re.compile(r"^\d+:.*>\s*$")
+ MARKER_BASE = "COMMAND_COMPLETED_MARKER"
+ 
+ 
++BREAKPOINT_ACCESS = {"execute": "e", "read": "r", "write": "w", "io": "i"}
++BREAKPOINT_KINDS = {"software": "bp", "deferred": "bu", "hardware": "ba"}
++
++
++def build_breakpoint_command(
++    location: str,
++    kind: str = "software",
++    access: str = "execute",
++    size: int = 1,
++    condition: Optional[str] = None,
++    one_shot: bool = False,
++) -> str:
++    """Assemble a WinDbg breakpoint command.
++
++    The three kinds are not interchangeable:
++
++    - ``software`` (``bp``) patches an int3 into the instruction stream. Cheap
++      and effectively unlimited, but it *modifies memory*, so code that
++      checksums itself will notice.
++    - ``deferred`` (``bu``) is resolved when the module appears, which is the
++      only way to break on something not yet loaded.
++    - ``hardware`` (``ba``) uses the CPU debug registers. Only four can be
++      active, but nothing in memory changes and it can trigger on **read** or
++      **write** as well as execute. The read case catches code that reads an
++      instruction without running it.
++
++    Raises:
++        ValueError: unknown kind or access, or a size the hardware cannot watch.
++    """
++    verb = BREAKPOINT_KINDS.get(kind)
++    if verb is None:
++        raise ValueError(
++            f"kind must be one of {sorted(BREAKPOINT_KINDS)}, got {kind!r}")
++
++    one = " /1" if one_shot else ""
++    if kind == "hardware":
++        letter = BREAKPOINT_ACCESS.get(access)
++        if letter is None:
++            raise ValueError(
++                f"access must be one of {sorted(BREAKPOINT_ACCESS)}, got {access!r}")
++        if size not in (1, 2, 4, 8):
++            raise ValueError(f"size must be 1, 2, 4 or 8, got {size}")
++        command = f"{verb}{one} {letter}{size} {location}"
++    else:
++        command = f"{verb}{one} {location}"
++
++    if condition:
++        # Stop only when the condition holds; resume automatically otherwise.
++        command += f' ".if ({condition}) {{}} .else {{gc}}"'
++    return command
++
++
+ class DebuggerError(Exception):
+     """Raised for any debugger session failure (launch, timeout, I/O)."""
+ 
+diff --git a/src/mcp_windbg/server.py b/src/mcp_windbg/server.py
+index 020f018..1902664 100644
+--- a/src/mcp_windbg/server.py
++++ b/src/mcp_windbg/server.py
+@@ -8,6 +8,7 @@ from typing import Dict, Optional
+ from contextlib import asynccontextmanager
+ 
+ from .cdb_session import CDBSession
++from .debug_session import build_breakpoint_command
+ from .kd_session import KDSession
+ from .filter_script import FilterScript, load_filter_script
+ from .prompts import load_prompt
+@@ -196,6 +197,57 @@ class OpenCdbAttach(BaseModel):
+     timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
+ 
+ 
++class SetBreakpoint(BaseModel):
++    session_id: str = Field(description="Session id from an open_* tool.")
++    location: str = Field(
++        description=(
++            "Where to break: a symbol (kernel32!CreateFileW), a module-qualified "
++            "offset (evil+0x1234), or an address (0x401000)."))
++    kind: str = Field(
++        default="software",
++        description=(
++            "software  - bp, an int3 patched into the instruction stream. Cheap and "
++            "unlimited, but it MODIFIES memory, so code that checksums itself will "
++            "notice.\n"
++            "deferred  - bu, resolved when the module loads. Use when the target "
++            "has not loaded the module yet, e.g. a payload mapped later.\n"
++            "hardware  - ba, a debug-register breakpoint. Limited to 4, but does not "
++            "modify memory and can fire on READ or WRITE as well as execute."))
++    access: str = Field(
++        default="execute",
++        description=(
++            "For hardware breakpoints only: execute, read, write, or io.\n"
++            "'read' is the one that catches code which READS an instruction without "
++            "running it - how syscall-number harvesting reads a stub it never calls."))
++    size: int = Field(
++        default=1, description="For hardware breakpoints: watched size in bytes (1, 2, 4 or 8).")
++    condition: Optional[str] = Field(
++        default=None,
++        description=(
++            "Optional expression; execution stops only when it is true, e.g. "
++            "'poi(esp+4) == 0x10'. Everything else is resumed automatically."))
++    one_shot: bool = Field(default=False, description="Remove the breakpoint after it fires once.")
++    timeout_seconds: Optional[int] = Field(default=None)
++
++
++class ListBreakpoints(BaseModel):
++    session_id: str = Field(description="Session id from an open_* tool.")
++    timeout_seconds: Optional[int] = Field(default=None)
++
++
++class ClearBreakpoint(BaseModel):
++    session_id: str = Field(description="Session id from an open_* tool.")
++    breakpoint_id: str = Field(
++        default="*",
++        description="Breakpoint number from list_breakpoints, or '*' for all of them.")
++    enable: Optional[bool] = Field(
++        default=None,
++        description=(
++            "Instead of clearing, disable (False) or enable (True) the breakpoint, "
++            "keeping it in the list."))
++    timeout_seconds: Optional[int] = Field(default=None)
++
++
+ class OpenKdSession(BaseModel):
+     """Parameters for attaching to a kernel target (-k, kd.exe)."""
+     connection_string: str = Field(description="Kernel connection string: KDNET 'net:port=50000,key=1.2.3.4', named pipe 'com:pipe,port=\\\\.\\pipe\\com_1,baud=115200', or serial 'com:port=COM1,baud=115200'.")
+@@ -406,6 +458,29 @@ def _create_server(
+                 """,
+                 inputSchema=OpenCdbAttach.model_json_schema(),
+             ),
++            Tool(
++                name="set_breakpoint",
++                description="""
++                Set a breakpoint on a live session. Software (bp), deferred (bu, resolves when the
++                module loads) or hardware (ba). Hardware breakpoints can fire on READ or WRITE as
++                well as execute, and unlike software breakpoints they do not modify memory, so
++                self-checksumming code cannot see them.
++                """,
++                inputSchema=SetBreakpoint.model_json_schema(),
++            ),
++            Tool(
++                name="list_breakpoints",
++                description="List the breakpoints on a session, with their ids, addresses and state.",
++                inputSchema=ListBreakpoints.model_json_schema(),
++            ),
++            Tool(
++                name="clear_breakpoint",
++                description="""
++                Remove a breakpoint by id, or all of them with '*'. Pass enable=false to disable
++                one without losing it, or enable=true to switch it back on.
++                """,
++                inputSchema=ClearBreakpoint.model_json_schema(),
++            ),
+             Tool(
+                 name="open_kd_session",
+                 description="""
+@@ -490,6 +565,15 @@ def _create_server(
+                     arguments, kd_path, symbols_path, timeout, verbose
+                 ), call_id)
+ 
++            if name == "set_breakpoint":
++                return filter_tool_content(name, _handle_set_breakpoint(arguments, timeout), call_id)
++
++            if name == "list_breakpoints":
++                return filter_tool_content(name, _handle_list_breakpoints(arguments, timeout), call_id)
++
++            if name == "clear_breakpoint":
++                return filter_tool_content(name, _handle_clear_breakpoint(arguments, timeout), call_id)
++
+             if name == "run_cdb_command":
+                 return filter_tool_content(name, _handle_run_command(
+                     RunCdbCommand(**arguments), "cdb", CDB_COMMAND_TIMEOUT, timeout
+@@ -650,6 +734,56 @@ def _create_server(
+         results.append("### Target Process Information\n```\n" + "\n".join(target_info) + "\n```\n\n")
+         return [TextContent(type="text", text="".join(results))]
+ 
++    def _handle_set_breakpoint(arguments, server_timeout):
++        args = SetBreakpoint(**arguments)
++        session = _require_session(args.session_id, "cdb")
++        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
++        try:
++            command = build_breakpoint_command(
++                location=args.location, kind=args.kind, access=args.access,
++                size=args.size, condition=args.condition, one_shot=args.one_shot,
++            )
++        except ValueError as e:
++            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(e)))
++
++        output = session.send_command(command, timeout=effective)
++        listing = session.send_command("bl", timeout=effective)
++        body = (
++            f"### Breakpoint set\n```\n{command}\n" + "\n".join(output) + "\n```\n\n"
++            "### Current breakpoints\n```\n" + "\n".join(listing) + "\n```\n"
++        )
++        if args.kind == "hardware":
++            body += (
++                "\nHardware breakpoints use the CPU debug registers, so at most four can be "
++                "active at once and they leave the instruction stream untouched.\n")
++        return [TextContent(type="text", text=body)]
++
++    def _handle_list_breakpoints(arguments, server_timeout):
++        args = ListBreakpoints(**arguments)
++        session = _require_session(args.session_id, "cdb")
++        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
++        listing = session.send_command("bl", timeout=effective)
++        text = "\n".join(listing).strip()
++        return [TextContent(type="text", text=(
++            "### Breakpoints\n```\n" + (text or "(none set)") + "\n```\n"))]
++
++    def _handle_clear_breakpoint(arguments, server_timeout):
++        args = ClearBreakpoint(**arguments)
++        session = _require_session(args.session_id, "cdb")
++        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
++        if args.enable is None:
++            command = f"bc {args.breakpoint_id}"
++            what = "cleared"
++        else:
++            command = f"{'be' if args.enable else 'bd'} {args.breakpoint_id}"
++            what = "enabled" if args.enable else "disabled"
++        session.send_command(command, timeout=effective)
++        listing = session.send_command("bl", timeout=effective)
++        text = "\n".join(listing).strip()
++        return [TextContent(type="text", text=(
++            f"Breakpoint {args.breakpoint_id} {what}.\n\n### Remaining\n```\n"
++            + (text or "(none set)") + "\n```\n"))]
++
+     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
+         args = OpenKdSession(**arguments)
+         effective = _effective_timeout(args.timeout_seconds, KD_OPEN_TIMEOUT, server_timeout)
+diff --git a/src/mcp_windbg/tests/test_build_debugger_args.py b/src/mcp_windbg/tests/test_build_debugger_args.py
+index c5b518e..5020834 100644
+--- a/src/mcp_windbg/tests/test_build_debugger_args.py
++++ b/src/mcp_windbg/tests/test_build_debugger_args.py
+@@ -80,3 +80,46 @@ def test_modes_are_independent():
+         args = build_debugger_args("cdb.exe", **kwargs)
+         assert args[0] == "cdb.exe"
+         assert len(args) > 1
++
++
++# --- breakpoint command construction ----------------------------------------
++
++from mcp_windbg.debug_session import build_breakpoint_command as bpc
++
++
++def test_software_breakpoint():
++    assert bpc("kernel32!CreateFileW") == "bp kernel32!CreateFileW"
++
++
++def test_deferred_breakpoint_for_a_module_not_yet_loaded():
++    assert bpc("evil!start", kind="deferred") == "bu evil!start"
++
++
++def test_hardware_read_breakpoint():
++    # The read case: catches code that reads an instruction without executing
++    # it, which is how syscall numbers get harvested from a stub.
++    assert bpc("ntdll!NtOpenProcess", kind="hardware", access="read", size=4) \
++        == "ba r4 ntdll!NtOpenProcess"
++
++
++def test_hardware_write_breakpoint_watches_a_region():
++    assert bpc("0x401000", kind="hardware", access="write", size=8) == "ba w8 0x401000"
++
++
++def test_one_shot_flag():
++    assert bpc("0x401000", one_shot=True) == "bp /1 0x401000"
++    assert bpc("0x401000", kind="hardware", one_shot=True) == "ba /1 e1 0x401000"
++
++
++def test_condition_resumes_when_false():
++    cmd = bpc("kernel32!CreateFileW", condition="poi(esp+4) == 0x10")
++    assert cmd.endswith('".if (poi(esp+4) == 0x10) {} .else {gc}"')
++
++
++def test_rejects_bad_kind_access_and_size():
++    with pytest.raises(ValueError):
++        bpc("x", kind="magic")
++    with pytest.raises(ValueError):
++        bpc("x", kind="hardware", access="sideways")
++    with pytest.raises(ValueError):
++        bpc("x", kind="hardware", size=3)
+-- 
+2.53.0
+
