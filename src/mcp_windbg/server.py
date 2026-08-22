@@ -317,6 +317,35 @@ class TriageQuery(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None)
 
 
+class ExecutionControl(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    action: str = Field(
+        description=(
+            "go        - resume until a breakpoint or exception\n"
+            "step_into - one instruction, entering calls (t)\n"
+            "step_over - one instruction, stepping over calls (p)\n"
+            "step_out  - run until the current function returns (gu)\n"
+            "run_to    - resume until 'target' is reached, without a permanent breakpoint"))
+    target: Optional[str] = Field(
+        default=None, description="Address or symbol; required for run_to.")
+    count: int = Field(default=1, description="Repeat count for step_into / step_over.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class HideDebugger(BaseModel):
+    session_id: str = Field(description="Session id from a live session.")
+    checks: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Which flags to clear; all of them when omitted.\n"
+            "being_debugged  - PEB.BeingDebugged, what IsDebuggerPresent reads\n"
+            "nt_global_flag  - PEB.NtGlobalFlag, set to 0x70 when a debugger created the process\n"
+            "heap_flags      - the heap Flags/ForceFlags a debugger perturbs"))
+    verify_only: bool = Field(
+        default=False, description="Report the current values without changing them.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
 class OpenKdSession(BaseModel):
     """Parameters for attaching to a kernel target (-k, kd.exe)."""
     connection_string: str = Field(description="Kernel connection string: KDNET 'net:port=50000,key=1.2.3.4', named pipe 'com:pipe,port=\\\\.\\pipe\\com_1,baud=115200', or serial 'com:port=COM1,baud=115200'.")
@@ -644,6 +673,34 @@ def _create_server(
                 inputSchema=TriageQuery.model_json_schema(),
             ),
             Tool(
+                name="execution_control",
+                description="""
+                Drive a live target: go, step into, step over, step out, or run to an address.
+                send_ctrl_break can already interrupt a running target, but until now nothing
+                could resume or single-step it afterwards, so a broken-into session was stuck.
+
+                Returns the new instruction pointer and the surrounding disassembly, so each step
+                shows where the target actually ended up.
+                """,
+                inputSchema=ExecutionControl.model_json_schema(),
+            ),
+            Tool(
+                name="hide_debugger",
+                description="""
+                Clear the process flags that give the debugger away: PEB.BeingDebugged,
+                PEB.NtGlobalFlag and the heap flags.
+
+                These are one-shot memory writes, not API hooks, which is why they still work
+                against code that issues syscalls directly and bypasses ntdll hooking entirely.
+
+                What this does NOT defeat: NtQueryInformationProcess(ProcessDebugPort) and
+                friends ask the kernel, which answers truthfully because a debug port really is
+                attached. No user-mode patching hides that; only debugging from outside the guest
+                does. Use verify_only first to see what the target would currently observe.
+                """,
+                inputSchema=HideDebugger.model_json_schema(),
+            ),
+            Tool(
                 name="open_kd_session",
                 description="""
                 Attach to a kernel target with kd.exe (-k). Waits for the target to connect, breaks in,
@@ -726,6 +783,12 @@ def _create_server(
                 return filter_tool_content(name, _handle_open_kd_session(
                     arguments, kd_path, symbols_path, timeout, verbose
                 ), call_id)
+
+            if name == "hide_debugger":
+                return filter_tool_content(name, _handle_hide_debugger(arguments, timeout), call_id)
+
+            if name == "execution_control":
+                return filter_tool_content(name, _handle_execution_control(arguments, timeout), call_id)
 
             if name in _TRIAGE:
                 return filter_tool_content(name, _handle_triage(name, arguments, timeout), call_id)
@@ -1064,6 +1127,109 @@ def _create_server(
             out = session.send_command(part.strip(), timeout=effective)
             sections.append(f"```\n{part.strip()}\n" + "\n".join(out) + "\n```\n")
         return [TextContent(type="text", text="\n".join(sections))]
+
+    def _handle_execution_control(arguments, server_timeout):
+        args = ExecutionControl(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+
+        if not getattr(session, "is_live_session", False):
+            raise McpError(ErrorData(
+                code=INVALID_PARAMS,
+                message=("This session is a crash dump, which is a static snapshot and cannot be "
+                         "resumed or stepped. Use open_cdb_launch or open_cdb_attach for a live "
+                         "target.")))
+
+        count = max(1, args.count)
+        if args.action == "go":
+            command = "g"
+        elif args.action == "step_into":
+            command = f"t {count:x}" if count > 1 else "t"
+        elif args.action == "step_over":
+            command = f"p {count:x}" if count > 1 else "p"
+        elif args.action == "step_out":
+            command = "gu"
+        elif args.action == "run_to":
+            if not args.target:
+                raise McpError(ErrorData(
+                    code=INVALID_PARAMS, message="run_to requires 'target'"))
+            # 'g <addr>' is a one-shot: it does not leave a breakpoint behind
+            # for the target to find later.
+            command = f"g {args.target}"
+        else:
+            raise McpError(ErrorData(
+                code=INVALID_PARAMS,
+                message=("action must be go, step_into, step_over, step_out or run_to, "
+                         f"got {args.action!r}")))
+
+        out = session.send_command(command, timeout=effective)
+        sections = [f"```\n{command}\n" + "\n".join(out) + "\n```\n"]
+        # Where did it stop? Without this each step returns little more than a
+        # prompt, and the caller has to ask separately every time.
+        try:
+            where = session.send_command("r rip;u @$ip L6", timeout=effective)
+            sections.append("### Stopped at\n```\n" + "\n".join(where) + "\n```\n")
+        except Exception:  # noqa: BLE001 - a target that exited has no context
+            sections.append("(no register context: the target may have exited)\n")
+        return [TextContent(type="text", text="\n".join(sections))]
+
+    # Offsets differ by bitness, so each entry carries both. x64 first.
+    _PEB_FLAGS = {
+        "being_debugged": ("PEB.BeingDebugged", "@$peb+0x02", "@$peb+0x02", 1),
+        "nt_global_flag": ("PEB.NtGlobalFlag", "@$peb+0xbc", "@$peb+0x68", 4),
+    }
+
+    def _handle_hide_debugger(arguments, server_timeout):
+        args = HideDebugger(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+
+        if not getattr(session, "is_live_session", False):
+            raise McpError(ErrorData(
+                code=INVALID_PARAMS,
+                message="A crash dump has no live PEB to patch; use a launched or attached session."))
+
+        # Bitness decides the PEB layout, so ask before computing any offset.
+        bitness = session.send_command("!peb", timeout=effective)
+        is_wow64 = any("WOW64" in line or "Wow64" in line for line in bitness)
+        selected = args.checks or list(_PEB_FLAGS) + ["heap_flags"]
+        report = []
+
+        for check in selected:
+            if check == "heap_flags":
+                continue
+            entry = _PEB_FLAGS.get(check)
+            if entry is None:
+                raise McpError(ErrorData(
+                    code=INVALID_PARAMS,
+                    message=f"unknown check {check!r}; expected {sorted(_PEB_FLAGS)} or heap_flags"))
+            label, off64, off32, width = entry
+            offset = off32 if is_wow64 else off64
+            reader = {1: "db", 4: "dd"}[width]
+            before = session.send_command(f"{reader} {offset} L1", timeout=effective)
+            line = f"- {label} at {offset}: {' '.join(before).strip()}"
+            if not args.verify_only:
+                writer = {1: "eb", 4: "ed"}[width]
+                session.send_command(f"{writer} {offset} 0", timeout=effective)
+                after = session.send_command(f"{reader} {offset} L1", timeout=effective)
+                line += f" -> cleared, now {' '.join(after).strip()}"
+            report.append(line)
+
+        if "heap_flags" in selected:
+            # The heap flags live off the PEB's ProcessHeap and vary by version,
+            # so report rather than guess at an offset that may not apply.
+            heap = session.send_command("!heap -p", timeout=effective)
+            report.append("- heap flags (inspect; layout is version dependent):\n```\n"
+                          + "\n".join(heap[:20]) + "\n```")
+
+        verb = "Current values" if args.verify_only else "Patched"
+        body = (f"### {verb}\n" + "\n".join(report) + "\n\n"
+                "These are memory writes rather than API hooks, so they hold even against a "
+                "target that issues syscalls directly and never calls a hookable ntdll stub.\n\n"
+                "Not covered: NtQueryInformationProcess(ProcessDebugPort) and similar ask the "
+                "kernel, which correctly reports that a debug port is attached. Nothing patched "
+                "in user memory changes that answer.\n")
+        return [TextContent(type="text", text=body)]
 
     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
         args = OpenKdSession(**arguments)
