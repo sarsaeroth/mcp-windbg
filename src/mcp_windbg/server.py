@@ -2,7 +2,9 @@ import os
 import traceback
 import glob
 import winreg
+import asyncio
 import logging
+import threading
 import uuid
 from typing import Dict, Optional
 from contextlib import asynccontextmanager
@@ -91,8 +93,24 @@ def _new_session_id(kind: str) -> str:
 
 def _register_session(session, kind: str, label: str) -> str:
     session_id = _new_session_id(kind)
-    _sessions[session_id] = {"session": session, "kind": kind, "label": label}
+    # A debugger session is a single stdin/stdout pipe driven by a marker
+    # protocol. Two commands interleaved on it produce garbled or misattributed
+    # output, so each session gets a lock; commands to the SAME session
+    # serialise, commands to different sessions do not.
+    _sessions[session_id] = {"session": session, "kind": kind, "label": label,
+                             "lock": threading.Lock()}
     return session_id
+
+
+# Tools that must reach a session even while it is busy. Everything else
+# serialises on the session lock.
+LOCK_EXEMPT = {"send_ctrl_break", "close_cdb_session", "close_kd_session"}
+
+
+def _session_lock(session_id: str):
+    """The lock guarding one session's pipe, or None for an unknown id."""
+    record = _sessions.get(session_id)
+    return record["lock"] if record else None
 
 
 def _require_session(session_id: str, kind: str):
@@ -777,10 +795,54 @@ def _create_server(
 
     @server.call_tool()
     async def call_tool(name, arguments: dict) -> list[TextContent]:
-        try:
-            call_id = uuid.uuid4().hex
-            arguments = filter_tool_arguments(name, arguments, call_id)
+        """Dispatch a tool call without blocking the event loop.
 
+        Every debugger operation here is synchronous: send_command writes to
+        cdb's stdin and blocks reading its stdout until a marker comes back.
+        Run inline in this coroutine, that stalls the whole server for the
+        duration of the command - so a 'g' that has not returned prevents the
+        server from servicing anything else, including the send_ctrl_break
+        meant to interrupt it. The one tool that requires concurrency was the
+        one guaranteed not to have it.
+
+        The work therefore runs on a worker thread. Sessions are not
+        thread-safe, so the blocking section holds that session's lock:
+        commands to one session stay serialised, commands to different
+        sessions proceed in parallel.
+        """
+        call_id = uuid.uuid4().hex
+        arguments = filter_tool_arguments(name, arguments, call_id)
+        return await asyncio.to_thread(_dispatch_tool, name, arguments, call_id)
+
+    def _dispatch_tool(name, arguments: dict, call_id: str) -> list[TextContent]:
+        """Synchronous tool dispatch. Runs on a worker thread."""
+        try:
+            # Serialise per session. Tools that open a session, or take no
+            # session, are not covered - there is nothing to contend with yet.
+            #
+            # LOCK_EXEMPT is the important part. send_ctrl_break exists to
+            # interrupt a command that is currently running, so making it wait
+            # for that command's lock would deadlock it against the very thing
+            # it is meant to stop. The close tools are exempt for the same
+            # reason: terminating the debugger is how you recover a session
+            # wedged in a command that will not return, and that must not
+            # queue behind it.
+            session_id = arguments.get("session_id") if isinstance(arguments, dict) else None
+            lock = None
+            if session_id and name not in LOCK_EXEMPT:
+                lock = _session_lock(session_id)
+            if lock is not None:
+                with lock:
+                    return _dispatch_tool_inner(name, arguments, call_id)
+            return _dispatch_tool_inner(name, arguments, call_id)
+        except McpError:
+            raise
+        except Exception as e:
+            logger.error(f"Error in tool {name}: {e}\n{traceback.format_exc()}")
+            raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"{name} failed: {e}"))
+
+    def _dispatch_tool_inner(name, arguments: dict, call_id: str) -> list[TextContent]:
+        try:
             if name == "list_dumps":
                 return filter_tool_content(name, _handle_list_dumps(arguments), call_id)
 

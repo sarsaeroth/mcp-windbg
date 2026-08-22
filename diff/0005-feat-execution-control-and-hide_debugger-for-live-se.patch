@@ -1,7 +1,7 @@
 From e0ecc9956ec3a5f69e9b270cf7d7f7132b65791c Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:44:51 -0600
-Subject: [PATCH 5/5] feat: execution control and hide_debugger for live
+Subject: [PATCH 5/6] feat: execution control and hide_debugger for live
  sessions
 
 execution_control drives a live target: go, step_into, step_over, step_out and

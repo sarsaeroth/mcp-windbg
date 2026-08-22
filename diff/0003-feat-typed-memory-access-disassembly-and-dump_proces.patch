@@ -1,7 +1,7 @@
 From 07d44d70347a59feabf69fa555f6abc3a5162f38 Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:39:55 -0600
-Subject: [PATCH 3/5] feat: typed memory access, disassembly, and dump_process
+Subject: [PATCH 3/6] feat: typed memory access, disassembly, and dump_process
 
 read_memory, write_memory, search_memory, disassemble and dump_process, so
 memory work no longer means composing WinDbg syntax by hand and parsing prose

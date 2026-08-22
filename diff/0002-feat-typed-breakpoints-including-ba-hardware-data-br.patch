@@ -1,7 +1,7 @@
 From e0a5d481f894c054591e4765eb8ad271993aab9a Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:37:31 -0600
-Subject: [PATCH 2/5] feat: typed breakpoints, including ba hardware/data
+Subject: [PATCH 2/6] feat: typed breakpoints, including ba hardware/data
  breakpoints
 
 Breakpoints could only be set by sending raw text through run_cdb_command, so

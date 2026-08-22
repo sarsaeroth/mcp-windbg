@@ -1,7 +1,7 @@
 From c2c7abd34e9166de136dc6b7ebc6e7386b270932 Mon Sep 17 00:00:00 2001
 From: Peter Clark <petergclark98@gmail.com>
 Date: Sat, 22 Aug 2026 04:40:50 -0600
-Subject: [PATCH 4/5] feat: typed triage - modules, threads, stack, handles,
+Subject: [PATCH 4/6] feat: typed triage - modules, threads, stack, handles,
  PEB/TEB, VAD
 
 Eight read-only queries that previously required knowing the WinDbg command
