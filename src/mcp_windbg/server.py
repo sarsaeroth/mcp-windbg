@@ -8,6 +8,7 @@ from typing import Dict, Optional
 from contextlib import asynccontextmanager
 
 from .cdb_session import CDBSession
+from .debug_session import build_breakpoint_command
 from .kd_session import KDSession
 from .filter_script import FilterScript, load_filter_script
 from .prompts import load_prompt
@@ -194,6 +195,57 @@ class OpenCdbAttach(BaseModel):
     follow_children: bool = Field(default=True, description="Debug child processes too (-o).")
     symbols_path: Optional[str] = Field(default=None, description="Extra symbol search path.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
+
+
+class SetBreakpoint(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    location: str = Field(
+        description=(
+            "Where to break: a symbol (kernel32!CreateFileW), a module-qualified "
+            "offset (evil+0x1234), or an address (0x401000)."))
+    kind: str = Field(
+        default="software",
+        description=(
+            "software  - bp, an int3 patched into the instruction stream. Cheap and "
+            "unlimited, but it MODIFIES memory, so code that checksums itself will "
+            "notice.\n"
+            "deferred  - bu, resolved when the module loads. Use when the target "
+            "has not loaded the module yet, e.g. a payload mapped later.\n"
+            "hardware  - ba, a debug-register breakpoint. Limited to 4, but does not "
+            "modify memory and can fire on READ or WRITE as well as execute."))
+    access: str = Field(
+        default="execute",
+        description=(
+            "For hardware breakpoints only: execute, read, write, or io.\n"
+            "'read' is the one that catches code which READS an instruction without "
+            "running it - how syscall-number harvesting reads a stub it never calls."))
+    size: int = Field(
+        default=1, description="For hardware breakpoints: watched size in bytes (1, 2, 4 or 8).")
+    condition: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional expression; execution stops only when it is true, e.g. "
+            "'poi(esp+4) == 0x10'. Everything else is resumed automatically."))
+    one_shot: bool = Field(default=False, description="Remove the breakpoint after it fires once.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class ListBreakpoints(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class ClearBreakpoint(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    breakpoint_id: str = Field(
+        default="*",
+        description="Breakpoint number from list_breakpoints, or '*' for all of them.")
+    enable: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Instead of clearing, disable (False) or enable (True) the breakpoint, "
+            "keeping it in the list."))
+    timeout_seconds: Optional[int] = Field(default=None)
 
 
 class OpenKdSession(BaseModel):
@@ -407,6 +459,29 @@ def _create_server(
                 inputSchema=OpenCdbAttach.model_json_schema(),
             ),
             Tool(
+                name="set_breakpoint",
+                description="""
+                Set a breakpoint on a live session. Software (bp), deferred (bu, resolves when the
+                module loads) or hardware (ba). Hardware breakpoints can fire on READ or WRITE as
+                well as execute, and unlike software breakpoints they do not modify memory, so
+                self-checksumming code cannot see them.
+                """,
+                inputSchema=SetBreakpoint.model_json_schema(),
+            ),
+            Tool(
+                name="list_breakpoints",
+                description="List the breakpoints on a session, with their ids, addresses and state.",
+                inputSchema=ListBreakpoints.model_json_schema(),
+            ),
+            Tool(
+                name="clear_breakpoint",
+                description="""
+                Remove a breakpoint by id, or all of them with '*'. Pass enable=false to disable
+                one without losing it, or enable=true to switch it back on.
+                """,
+                inputSchema=ClearBreakpoint.model_json_schema(),
+            ),
+            Tool(
                 name="open_kd_session",
                 description="""
                 Attach to a kernel target with kd.exe (-k). Waits for the target to connect, breaks in,
@@ -489,6 +564,15 @@ def _create_server(
                 return filter_tool_content(name, _handle_open_kd_session(
                     arguments, kd_path, symbols_path, timeout, verbose
                 ), call_id)
+
+            if name == "set_breakpoint":
+                return filter_tool_content(name, _handle_set_breakpoint(arguments, timeout), call_id)
+
+            if name == "list_breakpoints":
+                return filter_tool_content(name, _handle_list_breakpoints(arguments, timeout), call_id)
+
+            if name == "clear_breakpoint":
+                return filter_tool_content(name, _handle_clear_breakpoint(arguments, timeout), call_id)
 
             if name == "run_cdb_command":
                 return filter_tool_content(name, _handle_run_command(
@@ -649,6 +733,56 @@ def _create_server(
         target_info = session.send_command("!peb", timeout=effective)
         results.append("### Target Process Information\n```\n" + "\n".join(target_info) + "\n```\n\n")
         return [TextContent(type="text", text="".join(results))]
+
+    def _handle_set_breakpoint(arguments, server_timeout):
+        args = SetBreakpoint(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+        try:
+            command = build_breakpoint_command(
+                location=args.location, kind=args.kind, access=args.access,
+                size=args.size, condition=args.condition, one_shot=args.one_shot,
+            )
+        except ValueError as e:
+            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(e)))
+
+        output = session.send_command(command, timeout=effective)
+        listing = session.send_command("bl", timeout=effective)
+        body = (
+            f"### Breakpoint set\n```\n{command}\n" + "\n".join(output) + "\n```\n\n"
+            "### Current breakpoints\n```\n" + "\n".join(listing) + "\n```\n"
+        )
+        if args.kind == "hardware":
+            body += (
+                "\nHardware breakpoints use the CPU debug registers, so at most four can be "
+                "active at once and they leave the instruction stream untouched.\n")
+        return [TextContent(type="text", text=body)]
+
+    def _handle_list_breakpoints(arguments, server_timeout):
+        args = ListBreakpoints(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+        listing = session.send_command("bl", timeout=effective)
+        text = "\n".join(listing).strip()
+        return [TextContent(type="text", text=(
+            "### Breakpoints\n```\n" + (text or "(none set)") + "\n```\n"))]
+
+    def _handle_clear_breakpoint(arguments, server_timeout):
+        args = ClearBreakpoint(**arguments)
+        session = _require_session(args.session_id, "cdb")
+        effective = _effective_timeout(args.timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout)
+        if args.enable is None:
+            command = f"bc {args.breakpoint_id}"
+            what = "cleared"
+        else:
+            command = f"{'be' if args.enable else 'bd'} {args.breakpoint_id}"
+            what = "enabled" if args.enable else "disabled"
+        session.send_command(command, timeout=effective)
+        listing = session.send_command("bl", timeout=effective)
+        text = "\n".join(listing).strip()
+        return [TextContent(type="text", text=(
+            f"Breakpoint {args.breakpoint_id} {what}.\n\n### Remaining\n```\n"
+            + (text or "(none set)") + "\n```\n"))]
 
     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
         args = OpenKdSession(**arguments)

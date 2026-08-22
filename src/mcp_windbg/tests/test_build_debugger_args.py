@@ -80,3 +80,46 @@ def test_modes_are_independent():
         args = build_debugger_args("cdb.exe", **kwargs)
         assert args[0] == "cdb.exe"
         assert len(args) > 1
+
+
+# --- breakpoint command construction ----------------------------------------
+
+from mcp_windbg.debug_session import build_breakpoint_command as bpc
+
+
+def test_software_breakpoint():
+    assert bpc("kernel32!CreateFileW") == "bp kernel32!CreateFileW"
+
+
+def test_deferred_breakpoint_for_a_module_not_yet_loaded():
+    assert bpc("evil!start", kind="deferred") == "bu evil!start"
+
+
+def test_hardware_read_breakpoint():
+    # The read case: catches code that reads an instruction without executing
+    # it, which is how syscall numbers get harvested from a stub.
+    assert bpc("ntdll!NtOpenProcess", kind="hardware", access="read", size=4) \
+        == "ba r4 ntdll!NtOpenProcess"
+
+
+def test_hardware_write_breakpoint_watches_a_region():
+    assert bpc("0x401000", kind="hardware", access="write", size=8) == "ba w8 0x401000"
+
+
+def test_one_shot_flag():
+    assert bpc("0x401000", one_shot=True) == "bp /1 0x401000"
+    assert bpc("0x401000", kind="hardware", one_shot=True) == "ba /1 e1 0x401000"
+
+
+def test_condition_resumes_when_false():
+    cmd = bpc("kernel32!CreateFileW", condition="poi(esp+4) == 0x10")
+    assert cmd.endswith('".if (poi(esp+4) == 0x10) {} .else {gc}"')
+
+
+def test_rejects_bad_kind_access_and_size():
+    with pytest.raises(ValueError):
+        bpc("x", kind="magic")
+    with pytest.raises(ValueError):
+        bpc("x", kind="hardware", access="sideways")
+    with pytest.raises(ValueError):
+        bpc("x", kind="hardware", size=3)

@@ -37,6 +37,58 @@ PROMPT_REGEX = re.compile(r"^\d+:.*>\s*$")
 MARKER_BASE = "COMMAND_COMPLETED_MARKER"
 
 
+BREAKPOINT_ACCESS = {"execute": "e", "read": "r", "write": "w", "io": "i"}
+BREAKPOINT_KINDS = {"software": "bp", "deferred": "bu", "hardware": "ba"}
+
+
+def build_breakpoint_command(
+    location: str,
+    kind: str = "software",
+    access: str = "execute",
+    size: int = 1,
+    condition: Optional[str] = None,
+    one_shot: bool = False,
+) -> str:
+    """Assemble a WinDbg breakpoint command.
+
+    The three kinds are not interchangeable:
+
+    - ``software`` (``bp``) patches an int3 into the instruction stream. Cheap
+      and effectively unlimited, but it *modifies memory*, so code that
+      checksums itself will notice.
+    - ``deferred`` (``bu``) is resolved when the module appears, which is the
+      only way to break on something not yet loaded.
+    - ``hardware`` (``ba``) uses the CPU debug registers. Only four can be
+      active, but nothing in memory changes and it can trigger on **read** or
+      **write** as well as execute. The read case catches code that reads an
+      instruction without running it.
+
+    Raises:
+        ValueError: unknown kind or access, or a size the hardware cannot watch.
+    """
+    verb = BREAKPOINT_KINDS.get(kind)
+    if verb is None:
+        raise ValueError(
+            f"kind must be one of {sorted(BREAKPOINT_KINDS)}, got {kind!r}")
+
+    one = " /1" if one_shot else ""
+    if kind == "hardware":
+        letter = BREAKPOINT_ACCESS.get(access)
+        if letter is None:
+            raise ValueError(
+                f"access must be one of {sorted(BREAKPOINT_ACCESS)}, got {access!r}")
+        if size not in (1, 2, 4, 8):
+            raise ValueError(f"size must be 1, 2, 4 or 8, got {size}")
+        command = f"{verb}{one} {letter}{size} {location}"
+    else:
+        command = f"{verb}{one} {location}"
+
+    if condition:
+        # Stop only when the condition holds; resume automatically otherwise.
+        command += f' ".if ({condition}) {{}} .else {{gc}}"'
+    return command
+
+
 class DebuggerError(Exception):
     """Raised for any debugger session failure (launch, timeout, I/O)."""
 
