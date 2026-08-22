@@ -8,7 +8,11 @@ from typing import Dict, Optional
 from contextlib import asynccontextmanager
 
 from .cdb_session import CDBSession
-from .debug_session import build_breakpoint_command
+from .debug_session import (
+    build_breakpoint_command,
+    build_read_memory_command,
+    build_search_memory_command,
+)
 from .kd_session import KDSession
 from .filter_script import FilterScript, load_filter_script
 from .prompts import load_prompt
@@ -248,6 +252,60 @@ class ClearBreakpoint(BaseModel):
     timeout_seconds: Optional[int] = Field(default=None)
 
 
+class ReadMemory(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    address: str = Field(description="Address or expression, e.g. 0x401000, @rsp, evil+0x20.")
+    count: int = Field(default=32, description="How many units to show.")
+    format: str = Field(
+        default="bytes",
+        description=(
+            "bytes | words | dwords | qwords | ascii | unicode | pointers.\n"
+            "'pointers' (dps) resolves each pointer-sized value to a symbol, which "
+            "turns a raw stack or vtable into something readable in one step."))
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class WriteMemory(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    address: str = Field(description="Address to write to.")
+    hex_bytes: str = Field(description="Bytes as hex, e.g. '90 90 90' or '909090'.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class SearchMemory(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    pattern: str = Field(description="Bytes as hex ('48 8B 05'), or a string when pattern_type is ascii/unicode.")
+    pattern_type: str = Field(
+        default="bytes",
+        description=(
+            "bytes | ascii | unicode | dwords. Search the unicode form for API and "
+            "path strings - most Windows strings are UTF-16, so an ascii search "
+            "misses them."))
+    start: str = Field(default="0", description="Start address.")
+    length: str = Field(default="?", description="Range length; '?' searches all committed memory.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class Disassemble(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    address: str = Field(default="@$ip", description="Address, symbol, or @$ip for the current instruction.")
+    count: int = Field(default=16, description="Instruction count. Ignored when whole_function is set.")
+    whole_function: bool = Field(
+        default=False, description="Disassemble the entire containing function (uf) instead of a count.")
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
+class DumpProcess(BaseModel):
+    session_id: str = Field(description="Session id from an open_* tool.")
+    output_path: str = Field(description="Where to write the dump, in the GUEST filesystem.")
+    full: bool = Field(
+        default=True,
+        description=(
+            "Full dump (/ma) including all memory. This is what captures an unpacked "
+            "or injected payload; a mini dump will not contain it."))
+    timeout_seconds: Optional[int] = Field(default=None)
+
+
 class OpenKdSession(BaseModel):
     """Parameters for attaching to a kernel target (-k, kd.exe)."""
     connection_string: str = Field(description="Kernel connection string: KDNET 'net:port=50000,key=1.2.3.4', named pipe 'com:pipe,port=\\\\.\\pipe\\com_1,baud=115200', or serial 'com:port=COM1,baud=115200'.")
@@ -482,6 +540,46 @@ def _create_server(
                 inputSchema=ClearBreakpoint.model_json_schema(),
             ),
             Tool(
+                name="read_memory",
+                description="""
+                Read guest memory in a chosen format. 'pointers' resolves each pointer-sized value
+                to a symbol, which makes a raw stack or vtable readable in one step.
+                """,
+                inputSchema=ReadMemory.model_json_schema(),
+            ),
+            Tool(
+                name="write_memory",
+                description="""
+                Write bytes to guest memory. Used to patch a check out of the way, NOP a call, or
+                clear a flag the target reads.
+                """,
+                inputSchema=WriteMemory.model_json_schema(),
+            ),
+            Tool(
+                name="search_memory",
+                description="""
+                Search memory for a byte pattern or string. Search the unicode form for API and
+                path strings: most Windows strings are UTF-16, so an ascii search silently misses
+                them.
+                """,
+                inputSchema=SearchMemory.model_json_schema(),
+            ),
+            Tool(
+                name="disassemble",
+                description="Disassemble at an address or symbol, or the whole containing function.",
+                inputSchema=Disassemble.model_json_schema(),
+            ),
+            Tool(
+                name="dump_process",
+                description="""
+                Write a dump of the debugged process to a file in the guest. With full=true (/ma)
+                the dump contains all memory, which is what captures an unpacked or injected
+                payload - the decrypted image only exists in memory, so this is how it reaches
+                disk for static analysis.
+                """,
+                inputSchema=DumpProcess.model_json_schema(),
+            ),
+            Tool(
                 name="open_kd_session",
                 description="""
                 Attach to a kernel target with kd.exe (-k). Waits for the target to connect, breaks in,
@@ -564,6 +662,21 @@ def _create_server(
                 return filter_tool_content(name, _handle_open_kd_session(
                     arguments, kd_path, symbols_path, timeout, verbose
                 ), call_id)
+
+            if name == "read_memory":
+                return filter_tool_content(name, _handle_read_memory(arguments, timeout), call_id)
+
+            if name == "write_memory":
+                return filter_tool_content(name, _handle_write_memory(arguments, timeout), call_id)
+
+            if name == "search_memory":
+                return filter_tool_content(name, _handle_search_memory(arguments, timeout), call_id)
+
+            if name == "disassemble":
+                return filter_tool_content(name, _handle_disassemble(arguments, timeout), call_id)
+
+            if name == "dump_process":
+                return filter_tool_content(name, _handle_dump_process(arguments, timeout), call_id)
 
             if name == "set_breakpoint":
                 return filter_tool_content(name, _handle_set_breakpoint(arguments, timeout), call_id)
@@ -783,6 +896,74 @@ def _create_server(
         return [TextContent(type="text", text=(
             f"Breakpoint {args.breakpoint_id} {what}.\n\n### Remaining\n```\n"
             + (text or "(none set)") + "\n```\n"))]
+
+    def _memory_session(session_id, timeout_seconds, server_timeout):
+        return (_require_session(session_id, "cdb"),
+                _effective_timeout(timeout_seconds, CDB_COMMAND_TIMEOUT, server_timeout))
+
+    def _handle_read_memory(arguments, server_timeout):
+        args = ReadMemory(**arguments)
+        session, effective = _memory_session(args.session_id, args.timeout_seconds, server_timeout)
+        try:
+            command = build_read_memory_command(args.address, args.count, args.format)
+        except ValueError as e:
+            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(e)))
+        out = session.send_command(command, timeout=effective)
+        return [TextContent(type="text", text=f"```\n{command}\n" + "\n".join(out) + "\n```\n")]
+
+    def _handle_write_memory(arguments, server_timeout):
+        args = WriteMemory(**arguments)
+        session, effective = _memory_session(args.session_id, args.timeout_seconds, server_timeout)
+        raw = args.hex_bytes.replace(" ", "").replace("0x", "")
+        if len(raw) % 2 or not all(c in "0123456789abcdefABCDEF" for c in raw):
+            raise McpError(ErrorData(
+                code=INVALID_PARAMS,
+                message=f"hex_bytes must be whole hex bytes, got {args.hex_bytes!r}"))
+        spaced = " ".join(raw[i:i + 2] for i in range(0, len(raw), 2))
+        command = f"eb {args.address} {spaced}"
+        out = session.send_command(command, timeout=effective)
+        # Read it back: a write that silently failed on protected memory is
+        # otherwise indistinguishable from one that worked.
+        verify = session.send_command(
+            build_read_memory_command(args.address, max(1, len(raw) // 2), "bytes"),
+            timeout=effective)
+        return [TextContent(type="text", text=(
+            f"```\n{command}\n" + "\n".join(out) + "\n```\n\n"
+            "### Read back\n```\n" + "\n".join(verify) + "\n```\n"))]
+
+    def _handle_search_memory(arguments, server_timeout):
+        args = SearchMemory(**arguments)
+        session, effective = _memory_session(args.session_id, args.timeout_seconds, server_timeout)
+        try:
+            command = build_search_memory_command(
+                args.pattern, args.start, args.length, args.pattern_type)
+        except ValueError as e:
+            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(e)))
+        out = session.send_command(command, timeout=effective)
+        text = "\n".join(out).strip()
+        return [TextContent(type="text", text=(
+            f"```\n{command}\n" + (text or "(no matches)") + "\n```\n"))]
+
+    def _handle_disassemble(arguments, server_timeout):
+        args = Disassemble(**arguments)
+        session, effective = _memory_session(args.session_id, args.timeout_seconds, server_timeout)
+        command = f"uf {args.address}" if args.whole_function else f"u {args.address} L{args.count:x}"
+        out = session.send_command(command, timeout=effective)
+        return [TextContent(type="text", text=f"```\n{command}\n" + "\n".join(out) + "\n```\n")]
+
+    def _handle_dump_process(arguments, server_timeout):
+        args = DumpProcess(**arguments)
+        session, effective = _memory_session(args.session_id, args.timeout_seconds, server_timeout)
+        command = f".dump {'/ma' if args.full else '/m'} {args.output_path}"
+        out = session.send_command(command, timeout=max(effective, 300))
+        body = "\n".join(out)
+        note = ""
+        if args.full:
+            note = ("\nFull dump: contains all process memory, so an unpacked or injected "
+                    "payload is present in it even though it never existed on disk.\n")
+        return [TextContent(type="text", text=(
+            f"```\n{command}\n{body}\n```\n{note}\n"
+            f"The dump is on the GUEST at {args.output_path}; retrieve it to analyse it here.\n"))]
 
     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):
         args = OpenKdSession(**arguments)

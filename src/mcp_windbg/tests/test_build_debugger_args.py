@@ -123,3 +123,47 @@ def test_rejects_bad_kind_access_and_size():
         bpc("x", kind="hardware", access="sideways")
     with pytest.raises(ValueError):
         bpc("x", kind="hardware", size=3)
+
+
+# --- memory command construction --------------------------------------------
+
+from mcp_windbg.debug_session import (
+    build_read_memory_command as rmc,
+    build_search_memory_command as smc,
+)
+
+
+def test_read_memory_formats_and_length():
+    assert rmc("0x401000", 32, "bytes") == "db 0x401000 L20"
+    assert rmc("0x401000", 4, "qwords") == "dq 0x401000 L4"
+    # dps resolves each pointer to a symbol, which is why it is exposed at all.
+    assert rmc("@rsp", 10, "pointers") == "dps @rsp La"
+
+
+def test_string_reads_ignore_a_length():
+    # A string display runs to its terminator, so a length would be meaningless.
+    assert rmc("0x401000", 99, "ascii") == "da 0x401000"
+    assert rmc("0x401000", 99, "unicode") == "du 0x401000"
+
+
+def test_read_memory_rejects_bad_input():
+    with pytest.raises(ValueError):
+        rmc("0x401000", 32, "runes")
+    with pytest.raises(ValueError):
+        rmc("0x401000", 0)
+
+
+def test_search_bytes_and_strings():
+    assert smc("48 8B 05") == "s -b 0 L? 48 8B 05"
+    assert smc("http://", pattern_type="ascii") == 's -a 0 L? "http://"'
+    # Windows API and path strings are UTF-16; searching ascii silently misses them.
+    assert smc("evil.dll", pattern_type="unicode") == 's -u 0 L? "evil.dll"'
+
+
+def test_search_honours_range():
+    assert smc("90 90", start="0x400000", length="1000") == "s -b 0x400000 L1000 90 90"
+
+
+def test_search_rejects_unknown_type():
+    with pytest.raises(ValueError):
+        smc("x", pattern_type="runes")

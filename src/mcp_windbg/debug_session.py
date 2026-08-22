@@ -89,6 +89,51 @@ def build_breakpoint_command(
     return command
 
 
+MEMORY_FORMATS = {
+    "bytes": "db", "words": "dw", "dwords": "dd", "qwords": "dq",
+    "ascii": "da", "unicode": "du", "pointers": "dps",
+}
+
+
+def build_read_memory_command(address: str, count: int = 32, fmt: str = "bytes") -> str:
+    """Assemble a WinDbg memory display command.
+
+    ``dps`` is worth knowing about: it prints pointer-sized values *and resolves
+    each to a symbol*, which turns a raw stack or vtable into something
+    readable in one step.
+    """
+    verb = MEMORY_FORMATS.get(fmt)
+    if verb is None:
+        raise ValueError(f"format must be one of {sorted(MEMORY_FORMATS)}, got {fmt!r}")
+    if count <= 0:
+        raise ValueError(f"count must be positive, got {count}")
+    if fmt in ("ascii", "unicode"):
+        # String displays run to the terminator; a length would be ignored.
+        return f"{verb} {address}"
+    return f"{verb} {address} L{count:x}"
+
+
+def build_search_memory_command(
+    pattern: str,
+    start: str = "0",
+    length: str = "?",
+    pattern_type: str = "bytes",
+) -> str:
+    """Assemble a WinDbg memory search.
+
+    ``pattern_type`` picks how the pattern is interpreted: raw ``bytes``
+    ("48 8B 05"), an ``ascii`` string, or a ``unicode`` string. Searching for
+    the UTF-16 form matters on Windows, where most API strings are wide.
+    """
+    flag = {"bytes": "-b", "ascii": "-a", "unicode": "-u", "dwords": "-d"}.get(pattern_type)
+    if flag is None:
+        raise ValueError(
+            f"pattern_type must be bytes, ascii, unicode or dwords, got {pattern_type!r}")
+    if pattern_type in ("ascii", "unicode"):
+        pattern = f'"{pattern}"'
+    return f"s {flag} {start} L{length} {pattern}"
+
+
 class DebuggerError(Exception):
     """Raised for any debugger session failure (launch, timeout, I/O)."""
 
