@@ -1,9 +1,11 @@
 """User-mode debugging session driven by ``cdb.exe``.
 
-Handles the two user-mode attach modes:
+Handles the user-mode attach modes:
 
-- a crash **dump** (``-z``), a static target, and
-- a user-mode **remote** debug server (``-remote``), a live target.
+- a crash **dump** (``-z``), a static target,
+- a user-mode **remote** debug server (``-remote``), a live target,
+- **launching** a new process under the debugger, and
+- **attaching** to an already-running process by pid (``-p``).
 
 Kernel debugging lives in :mod:`kd_session` (it needs ``kd.exe`` and a different
 connect handshake). The shared subprocess/marker machinery is in
@@ -53,6 +55,11 @@ class CDBSession(DebuggerSession):
         verbose: bool = False,
         additional_args: Optional[List[str]] = None,
         auto_dump_dir_symbols: bool = True,
+        launch_command: Optional[List[str]] = None,
+        attach_pid: Optional[int] = None,
+        follow_children: bool = True,
+        initial_break: bool = True,
+        noninvasive: bool = False,
     ):
         """Start a user-mode session.
 
@@ -65,24 +72,48 @@ class CDBSession(DebuggerSession):
             verbose: Echo debugger output for debugging.
             additional_args: Extra cdb.exe arguments.
             auto_dump_dir_symbols: Prepend the dump's directory to the symbol path.
+            launch_command: Executable and its arguments, to start under the debugger.
+            attach_pid: Process id to attach to.
+            follow_children: Debug child processes too (``-o``). Default True.
+            initial_break: Stop at the initial breakpoint so breakpoints can be
+                set before the target runs. Default True.
+            noninvasive: Attach without suspending or controlling (``-pv``).
 
         Raises:
             CDBError: cdb.exe not found or failed to start / initialize.
-            FileNotFoundError: the dump file does not exist.
-            ValueError: neither or both attach sources provided.
+            FileNotFoundError: the dump file or launch executable does not exist.
+            ValueError: no attach source, or more than one, provided.
         """
-        provided = [c for c in (dump_path, remote_connection) if c]
+        provided = [
+            c for c in (dump_path, remote_connection, launch_command,
+                        attach_pid if attach_pid is not None else None)
+            if c is not None and c != []
+        ]
         if not provided:
-            raise ValueError("Either dump_path or remote_connection must be provided")
+            raise ValueError(
+                "One of dump_path, remote_connection, launch_command or "
+                "attach_pid must be provided"
+            )
         if len(provided) > 1:
-            raise ValueError("dump_path and remote_connection are mutually exclusive")
+            raise ValueError(
+                "dump_path, remote_connection, launch_command and attach_pid "
+                "are mutually exclusive"
+            )
 
         if dump_path and not os.path.isfile(dump_path):
             raise FileNotFoundError(f"Dump file not found: {dump_path}")
+        if launch_command and not os.path.isfile(launch_command[0]):
+            raise FileNotFoundError(f"Executable not found: {launch_command[0]}")
+        if attach_pid is not None and attach_pid <= 0:
+            raise ValueError(f"Invalid pid: {attach_pid}")
 
         self.dump_path = dump_path
         self.remote_connection = remote_connection
-        self.is_live_session = bool(remote_connection)
+        self.launch_command = launch_command
+        self.attach_pid = attach_pid
+        # A dump is the only static target; everything else is a live process
+        # that can be resumed, single-stepped and broken into.
+        self.is_live_session = not bool(dump_path)
 
         cdb_path = find_executable(DEFAULT_CDB_PATHS, cdb_path)
         if not cdb_path:
@@ -100,6 +131,11 @@ class CDBSession(DebuggerSession):
             remote_connection=remote_connection,
             symbols_path=symbols_path,
             additional_args=additional_args,
+            launch_command=launch_command,
+            attach_pid=attach_pid,
+            follow_children=follow_children,
+            initial_break=initial_break,
+            noninvasive=noninvasive,
         )
 
         super().__init__(

@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 #   - a KDNET memory read can be slow, especially on a flaky link.
 CDB_DUMP_OPEN_TIMEOUT = 180
 CDB_REMOTE_OPEN_TIMEOUT = 60
+CDB_LAUNCH_TIMEOUT = 90
+CDB_ATTACH_TIMEOUT = 60
 KD_OPEN_TIMEOUT = 60
 CDB_COMMAND_TIMEOUT = 60
 KD_COMMAND_TIMEOUT = 120
@@ -160,6 +162,38 @@ class OpenCdbRemote(BaseModel):
     include_modules: bool = Field(default=False, description="Include loaded modules (lm) in the initial output.")
     include_threads: bool = Field(default=False, description="Include threads (~) in the initial output.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the connect timeout (seconds).")
+
+
+class OpenCdbLaunch(BaseModel):
+    target_path: str = Field(description="Full path to the executable to start under the debugger.")
+    target_args: Optional[list[str]] = Field(
+        default=None, description="Arguments passed to the target, not to the debugger.")
+    initial_break: bool = Field(
+        default=True,
+        description=(
+            "Stop at the initial breakpoint before any of the target's own code "
+            "runs. Keep this True to set breakpoints on a sample before it "
+            "executes; set False to let it run immediately."))
+    follow_children: bool = Field(
+        default=True,
+        description=(
+            "Debug child processes too (-o). Needed for launchers and droppers, "
+            "which do their real work in a child."))
+    symbols_path: Optional[str] = Field(default=None, description="Extra symbol search path.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
+
+
+class OpenCdbAttach(BaseModel):
+    pid: int = Field(description="Process id to attach to.")
+    noninvasive: bool = Field(
+        default=False,
+        description=(
+            "Attach without suspending or controlling the target (-pv). Use when "
+            "the process must keep running and its timing must not change; the "
+            "session is then read-only."))
+    follow_children: bool = Field(default=True, description="Debug child processes too (-o).")
+    symbols_path: Optional[str] = Field(default=None, description="Extra symbol search path.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the tool timeout.")
 
 
 class OpenKdSession(BaseModel):
@@ -352,6 +386,27 @@ def _create_server(
                 inputSchema=OpenCdbRemote.model_json_schema(),
             ),
             Tool(
+                name="open_cdb_launch",
+                description="""
+                Start a program under the debugger and stop before it runs any of its own code.
+                This is how you debug a sample you have on disk: previously the only live option
+                was connecting to a 'cdb -server' someone had already started by hand.
+                Child processes are followed by default (-o), which launchers and droppers need.
+                Returns a session_id for the breakpoint, memory, execution and triage tools.
+                """,
+                inputSchema=OpenCdbLaunch.model_json_schema(),
+            ),
+            Tool(
+                name="open_cdb_attach",
+                description="""
+                Attach the debugger to an already-running process by pid. Use for a process that
+                is already live, or one spawned by something else you are watching.
+                Set noninvasive to inspect without suspending or controlling it, when the target's
+                timing must not change. Returns a session_id.
+                """,
+                inputSchema=OpenCdbAttach.model_json_schema(),
+            ),
+            Tool(
                 name="open_kd_session",
                 description="""
                 Attach to a kernel target with kd.exe (-k). Waits for the target to connect, breaks in,
@@ -417,6 +472,16 @@ def _create_server(
 
             if name == "open_cdb_remote":
                 return filter_tool_content(name, _handle_open_cdb_remote(
+                    arguments, cdb_path, symbols_path, timeout, verbose
+                ), call_id)
+
+            if name == "open_cdb_launch":
+                return filter_tool_content(name, _handle_open_cdb_launch(
+                    arguments, cdb_path, symbols_path, timeout, verbose
+                ), call_id)
+
+            if name == "open_cdb_attach":
+                return filter_tool_content(name, _handle_open_cdb_attach(
                     arguments, cdb_path, symbols_path, timeout, verbose
                 ), call_id)
 
@@ -533,6 +598,56 @@ def _create_server(
         registers = session.send_command("r", timeout=effective)
         results.append("### Current Registers\n```\n" + "\n".join(registers) + "\n```\n\n")
         results.extend(_optional_sections(session, args, effective))
+        return [TextContent(type="text", text="".join(results))]
+
+    def _handle_open_cdb_launch(arguments, cdb_path, symbols_path, server_timeout, verbose):
+        args = OpenCdbLaunch(**arguments)
+        effective = _effective_timeout(args.timeout_seconds, CDB_LAUNCH_TIMEOUT, server_timeout)
+        effective_symbols = _combine_symbols(args.symbols_path, symbols_path)
+        command = [args.target_path] + list(args.target_args or [])
+        try:
+            session = CDBSession(
+                launch_command=command, cdb_path=cdb_path,
+                symbols_path=effective_symbols, timeout=effective, verbose=verbose,
+                follow_children=args.follow_children, initial_break=args.initial_break,
+            )
+        except Exception as e:
+            raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to launch target under cdb: {e}"))
+
+        session_id = _register_session(session, "cdb", f"launch {args.target_path}")
+        results = [_session_header(session_id, "cdb", f"launched {' '.join(command)}")]
+        if args.initial_break:
+            results.append(
+                "The target is stopped at the initial breakpoint. Its own code has not run yet, "
+                "so this is the point to set breakpoints before resuming.\n\n")
+        modules = session.send_command("lm", timeout=effective)
+        results.append("### Loaded Modules\n```\n" + "\n".join(modules) + "\n```\n\n")
+        registers = session.send_command("r", timeout=effective)
+        results.append("### Registers\n```\n" + "\n".join(registers) + "\n```\n\n")
+        return [TextContent(type="text", text="".join(results))]
+
+    def _handle_open_cdb_attach(arguments, cdb_path, symbols_path, server_timeout, verbose):
+        args = OpenCdbAttach(**arguments)
+        effective = _effective_timeout(args.timeout_seconds, CDB_ATTACH_TIMEOUT, server_timeout)
+        effective_symbols = _combine_symbols(args.symbols_path, symbols_path)
+        try:
+            session = CDBSession(
+                attach_pid=args.pid, cdb_path=cdb_path,
+                symbols_path=effective_symbols, timeout=effective, verbose=verbose,
+                follow_children=args.follow_children, noninvasive=args.noninvasive,
+            )
+        except Exception as e:
+            raise McpError(ErrorData(code=INTERNAL_ERROR, message=f"Failed to attach to pid {args.pid}: {e}"))
+
+        mode = "non-invasively " if args.noninvasive else ""
+        session_id = _register_session(session, "cdb", f"attach pid {args.pid}")
+        results = [_session_header(session_id, "cdb", f"{mode}attached to pid {args.pid}")]
+        if args.noninvasive:
+            results.append(
+                "Non-invasive attach: the target is not suspended and cannot be controlled. "
+                "Memory and state can be read; execution control and breakpoints cannot be used.\n\n")
+        target_info = session.send_command("!peb", timeout=effective)
+        results.append("### Target Process Information\n```\n" + "\n".join(target_info) + "\n```\n\n")
         return [TextContent(type="text", text="".join(results))]
 
     def _handle_open_kd_session(arguments, kd_path, symbols_path, server_timeout, verbose):

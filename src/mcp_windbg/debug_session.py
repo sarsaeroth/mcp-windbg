@@ -48,6 +48,11 @@ def build_debugger_args(
     kernel_connection: Optional[str] = None,
     symbols_path: Optional[str] = None,
     additional_args: Optional[List[str]] = None,
+    launch_command: Optional[List[str]] = None,
+    attach_pid: Optional[int] = None,
+    follow_children: bool = True,
+    initial_break: bool = True,
+    noninvasive: bool = False,
 ) -> List[str]:
     """Assemble the debugger command line for a session.
 
@@ -60,9 +65,23 @@ def build_debugger_args(
     - ``kernel_connection`` attaches to a kernel target with ``-k`` (KDNET
       ``net:port=,key=``, named pipe ``com:pipe,port=\\\\.\\pipe\\name,...``, or
       serial ``com:port=COM1,baud=115200``).
+    - ``launch_command`` starts a new process under the debugger.
+    - ``attach_pid`` attaches to an already-running process with ``-p``.
 
     ``-remote`` and ``-k`` are different mechanisms: ``-remote`` cannot drive a
     kernel cable and ``-k`` cannot drive a user-mode debug server.
+
+    Launch and attach options:
+
+    - ``follow_children`` adds ``-o``, so child processes are debugged too. On by
+      default because a launcher or dropper does its work in a child, and
+      without it the debugger sits on a parent that has already exited.
+    - ``initial_break`` keeps the initial breakpoint, which is what lets
+      breakpoints be set before any of the target's own code runs. Clearing it
+      adds ``-g``.
+    - ``noninvasive`` uses ``-pv``, attaching without suspending the target and
+      without the ability to control it. Useful for inspecting a process whose
+      timing must not change.
     """
     args = [debugger_path]
 
@@ -72,12 +91,29 @@ def build_debugger_args(
         args.extend(["-remote", remote_connection])
     elif kernel_connection:
         args.extend(["-k", kernel_connection])
+    elif attach_pid is not None:
+        if noninvasive:
+            args.append("-pv")
+        args.extend(["-p", str(attach_pid)])
+
+    if launch_command or attach_pid is not None:
+        # -o is meaningless for a non-invasive attach: that session cannot
+        # control the target, so it cannot debug a child either.
+        if follow_children and not noninvasive:
+            args.append("-o")
+        if not initial_break:
+            args.append("-g")
 
     if symbols_path:
         args.extend(["-y", symbols_path])
 
     if additional_args:
         args.extend(additional_args)
+
+    # The target command line must come last: everything after it is passed to
+    # the debuggee, not to the debugger.
+    if launch_command:
+        args.extend(launch_command)
 
     return args
 
